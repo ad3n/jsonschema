@@ -1292,6 +1292,61 @@ func TestDynamicRefValidatesAgainstResolvedDynamicAnchor(t *testing.T) {
 	assert.False(t, result.IsValid())
 }
 
+func TestDynamicRefFindsAnchorInResourceEnteredThroughPointerRef(t *testing.T) {
+	// The $ref chain enters "second" and "third" through "#/$defs/stuff",
+	// never through their roots. Both resources are still in the dynamic
+	// scope, so "#name" must resolve to the outermost anchor: maxLength 2.
+	compiler := NewCompiler()
+	schema, err := compiler.Compile([]byte(`{
+		"$id": "https://example.com/dynamic-scope/base",
+		"$ref": "first#/$defs/stuff",
+		"$defs": {
+			"first": {
+				"$id": "first",
+				"$defs": {"stuff": {"$ref": "second#/$defs/stuff"}}
+			},
+			"second": {
+				"$id": "second",
+				"$defs": {
+					"stuff": {"$ref": "third#/$defs/stuff"},
+					"name": {"$dynamicAnchor": "name", "maxLength": 2}
+				}
+			},
+			"third": {
+				"$id": "third",
+				"$defs": {
+					"stuff": {
+						"type": "object",
+						"properties": {"name": {"$dynamicRef": "#name"}}
+					},
+					"name": {"$dynamicAnchor": "name", "maxLength": 3}
+				}
+			}
+		}
+	}`))
+	require.NoError(t, err)
+
+	type record struct {
+		Name string `json:"name"`
+	}
+	tests := []struct {
+		name  string
+		valid bool
+	}{
+		{name: "hi", valid: true},
+		{name: "hey", valid: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			object := map[string]any{"name": tt.name}
+			assert.Equal(t, tt.valid, schema.Validate(object).IsValid(), "Validate")
+			assert.Equal(t, tt.valid, schema.ValidateMap(object).IsValid(), "ValidateMap")
+			assert.Equal(t, tt.valid, schema.ValidateStruct(record{Name: tt.name}).IsValid(), "ValidateStruct")
+			assert.Equal(t, tt.valid, schema.ValidateJSON([]byte(`{"name":"`+tt.name+`"}`)).IsValid(), "ValidateJSON")
+		})
+	}
+}
+
 func TestConditionalThenAndElseBranchesReportMismatches(t *testing.T) {
 	schema := If(Object(Prop("kind", Const("premium")))).Then(
 		Object(Prop("features", Array(MinItems(2)))),
@@ -1725,12 +1780,63 @@ func TestIsTimeRFC3339Boundaries(t *testing.T) {
 		{name: "empty fractional seconds", value: "23:59:59.Z", want: false},
 		{name: "invalid offset sign", value: "23:59:59~00:00", want: false},
 		{name: "invalid offset minute", value: "23:59:59+00:60", want: false},
+		{name: "signed hour", value: "+9:30:00Z", want: false},
+		{name: "signed minute", value: "12:+9:00Z", want: false},
+		{name: "signed second", value: "12:00:+9Z", want: false},
+		{name: "signed offset hour", value: "12:00:00++9:00", want: false},
+		{name: "signed offset minute", value: "12:00:00+09:+0", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			assert.Equal(t, tt.want, IsTime(tt.value))
+		})
+	}
+}
+
+func TestIsIPV4RejectsSignedOctets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "leading plus", value: "+1.2.3.4"},
+		{name: "plus in a middle octet", value: "1.+2.3.4"},
+		{name: "negative zero", value: "1.2.3.-0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.False(t, IsIPV4(tt.value))
+		})
+	}
+}
+
+func TestSignedFormatPartsWithAssertion(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		format  string
+		invalid string
+		valid   string
+	}{
+		{"ipv4", `"+1.2.3.4"`, `"1.2.3.4"`},
+		{"time", `"12:00:00+09:+0"`, `"12:00:00+09:00"`},
+		{"date-time", `"2020-01-01T+9:30:00Z"`, `"2020-01-01T09:30:00Z"`},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			document := []byte(`{"format":"` + tc.format + `"}`)
+			annotation, err := NewCompiler().Compile(document)
+			require.NoError(t, err)
+			assertion, err := NewCompiler().SetAssertFormat(true).Compile(document)
+			require.NoError(t, err)
+
+			assert.True(t, annotation.ValidateJSON([]byte(tc.invalid)).IsValid())
+			assert.False(t, assertion.ValidateJSON([]byte(tc.invalid)).IsValid())
+			assert.True(t, assertion.ValidateJSON([]byte(tc.valid)).IsValid())
 		})
 	}
 }

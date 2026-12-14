@@ -843,10 +843,12 @@ func (ds *DynamicScope) Size() int {
 
 // LookupDynamicAnchor searches for a dynamic anchor in the dynamic scope.
 func (ds *DynamicScope) LookupDynamicAnchor(anchor string) *Schema {
-	// use the first schema dynamic anchor matching the anchor
+	// The outermost schema resource that defines the anchor wins. A $ref to
+	// "other#/$defs/x" enters the "other" resource even though its root is not
+	// evaluated, so check the resource of each scope entry.
 	for _, schema := range ds.schemas {
-		if schema.dynamicAnchors != nil && schema.dynamicAnchors[anchor] != nil {
-			return schema.dynamicAnchors[anchor]
+		if target := schema.scopeSchema().dynamicAnchors[anchor]; target != nil {
+			return target
 		}
 	}
 
@@ -862,12 +864,18 @@ func (ds *DynamicScope) Contains(schema *Schema) bool {
 // to the same instance value. Recursive schemas are valid over finite JSON
 // trees; only the same schema/data pair needs a cycle break.
 func (ds *DynamicScope) ContainsEvaluation(schema *Schema, instance any) bool {
+	firstMatch := slices.Index(ds.schemas, schema)
+	if firstMatch < 0 {
+		return false
+	}
+
 	key := newEvaluationInstanceKey(instance)
-	for i, activeSchema := range ds.schemas {
-		if activeSchema == schema && ds.instanceKeys[i] == key {
+	for i := firstMatch; i < len(ds.schemas); i++ {
+		if ds.schemas[i] == schema && ds.instanceKeys[i].equal(key) {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -876,6 +884,22 @@ type evaluationInstanceKey struct {
 	pointer uintptr
 	value   any
 	isNil   bool
+}
+
+func (key evaluationInstanceKey) equal(other evaluationInstanceKey) bool {
+	if key.typeOf != other.typeOf || key.pointer != other.pointer || key.isNil != other.isNil {
+		return false
+	}
+
+	if key.value == nil || other.value == nil {
+		return key.value == nil && other.value == nil
+	}
+
+	if reflect.ValueOf(key.value).Comparable() && reflect.ValueOf(other.value).Comparable() {
+		return key.value == other.value
+	}
+
+	return fmt.Sprintf("%#v", key.value) == fmt.Sprintf("%#v", other.value)
 }
 
 func newEvaluationInstanceKey(instance any) evaluationInstanceKey {
@@ -894,12 +918,10 @@ func newEvaluationInstanceKey(instance any) evaluationInstanceKey {
 	default:
 		if rv.Type().Comparable() {
 			key.value = instance
-		} else {
-			// Non-comparable values cannot form cycles without an address-bearing
-			// container, so their type alone is sufficient for the conservative
-			// recursion guard used by unsupported caller values.
-			key.value = fmt.Sprintf("%#v", instance)
+			return key
 		}
+
+		key.value = fmt.Sprintf("%#v", instance)
 	}
 
 	return key

@@ -51,71 +51,132 @@ type FieldInfo struct {
 	Type      reflect.Type // Field type
 }
 
-// Global cache for struct field information
-var fieldCacheMap sync.Map
+type structField struct {
+	index     []int
+	typ       reflect.Type
+	omitEmpty bool
+	omitZero  bool
+}
 
-// jsonTagIgnore is the special value used in JSON tags to skip a field
-const jsonTagIgnore = "-"
+var fieldCacheMap sync.Map // map[reflect.Type]map[string]structField
 
-// getFieldCache retrieves or creates cached field information for a struct type
-func getFieldCache(structType reflect.Type) *FieldCache {
+// getFieldCache retrieves or creates cached field information for a struct type.
+func getFieldCache(structType reflect.Type) map[string]structField {
 	if cached, ok := fieldCacheMap.Load(structType); ok {
-		return cached.(*FieldCache)
+		return cached.(map[string]structField)
 	}
 
-	cache := parseStructType(structType)
-	fieldCacheMap.Store(structType, cache)
-	return cache
+	fields, _ := fieldCacheMap.LoadOrStore(structType, parseStructType(structType))
+	return fields.(map[string]structField)
 }
 
-// parseStructType analyzes a struct type and extracts field information
-func parseStructType(structType reflect.Type) *FieldCache {
-	cache := &FieldCache{
-		FieldsByName: make(map[string]FieldInfo),
+// parseStructType promotes exported fields from anonymous structs without an
+// explicit JSON name. Shallow fields win, then tagged fields at the same depth.
+// A tie at the winning priority hides the name.
+func parseStructType(structType reflect.Type) map[string]structField {
+	type embedded struct {
+		index     []int
+		ambiguous bool
+	}
+	type candidate struct {
+		structField
+		tagged    bool
+		ambiguous bool
 	}
 
-	for field := range structType.Fields() {
-		// Skip unexported fields
-		if !field.IsExported() {
-			continue
+	visited := make(map[reflect.Type]bool)
+	current := map[reflect.Type]embedded{structType: {}}
+	candidates := make(map[string]candidate)
+
+	for depth := 1; len(current) > 0; depth++ {
+		for typ := range current {
+			visited[typ] = true
 		}
 
-		jsonName, omitempty, omitzero := parseJSONTag(field.Tag.Get("json"), field.Name)
-		if jsonName == jsonTagIgnore {
-			continue // Skip fields marked with json:"-"
-		}
+		next := make(map[reflect.Type]embedded)
+		for typ, parent := range current {
+			for field := range typ.Fields() {
+				tag := field.Tag.Get("json")
+				if tag == "-" {
+					continue
+				}
+				name, options, _ := strings.Cut(tag, ",")
+				tagged := name != ""
 
-		cache.FieldsByName[jsonName] = FieldInfo{
-			Index:     field.Index[0],
-			JSONName:  jsonName,
-			Omitempty: omitempty,
-			Omitzero:  omitzero,
-			Type:      field.Type,
+				if field.Anonymous && !tagged {
+					embeddedType := field.Type
+					if embeddedType.Kind() == reflect.Pointer {
+						embeddedType = embeddedType.Elem()
+					}
+					if embeddedType.Kind() == reflect.Struct {
+						if visited[embeddedType] {
+							continue
+						}
+						// Expand each type once per depth. Every descendant of
+						// a repeated path also has multiple candidates.
+						if entry, exists := next[embeddedType]; exists {
+							entry.ambiguous = true
+							next[embeddedType] = entry
+						} else {
+							next[embeddedType] = embedded{
+								index:     slices.Concat(parent.index, field.Index),
+								ambiguous: parent.ambiguous,
+							}
+						}
+						continue
+					}
+				}
+				if !field.IsExported() {
+					continue
+				}
+
+				if !tagged {
+					name = field.Name
+				}
+				previous, exists := candidates[name]
+				if exists && len(previous.index) < depth {
+					continue
+				}
+				switch {
+				case !exists || (tagged && !previous.tagged):
+					candidates[name] = candidate{
+						structField: structField{
+							index:     slices.Concat(parent.index, field.Index),
+							typ:       field.Type,
+							omitEmpty: strings.Contains(options, "omitempty"),
+							omitZero:  strings.Contains(options, "omitzero"),
+						},
+						tagged:    tagged,
+						ambiguous: parent.ambiguous,
+					}
+				case tagged == previous.tagged:
+					previous.ambiguous = true
+					candidates[name] = previous
+				}
+			}
 		}
-		cache.FieldCount++
+		current = next
 	}
 
-	return cache
+	fields := make(map[string]structField, len(candidates))
+	for name, field := range candidates {
+		if !field.ambiguous {
+			fields[name] = field.structField
+		}
+	}
+	return fields
 }
 
-// parseJSONTag parses a JSON struct tag and returns the field name, omitempty and omitzero flags
-func parseJSONTag(tag, defaultName string) (string, bool, bool) {
-	if tag == "" {
-		return defaultName, false, false
+// fieldByIndex returns an invalid value when a nil embedding hides the field.
+func fieldByIndex(structValue reflect.Value, index []int) reflect.Value {
+	if len(index) == 1 {
+		return structValue.Field(index[0])
 	}
-
-	if commaIdx := strings.IndexByte(tag, ','); commaIdx >= 0 {
-		name := tag[:commaIdx]
-		if name == "" {
-			name = defaultName
-		}
-		options := tag[commaIdx:]
-		omitempty := strings.Contains(options, "omitempty")
-		omitzero := strings.Contains(options, "omitzero")
-		return name, omitempty, omitzero
+	fieldValue, err := structValue.FieldByIndexErr(index)
+	if err != nil {
+		return reflect.Value{}
 	}
-
-	return tag, false, false
+	return fieldValue
 }
 
 // isZeroValue checks if a reflect.Value represents a zero value for omitzero behavior
@@ -133,9 +194,11 @@ func isZeroValue(rv reflect.Value) bool {
 }
 
 // shouldOmitField determines if a field should be omitted based on omitempty/omitzero tags
-func shouldOmitField(fieldInfo FieldInfo, fieldValue reflect.Value) bool {
-	return fieldInfo.Omitzero && isZeroValue(fieldValue) ||
-		fieldInfo.Omitempty && isEmptyValue(fieldValue)
+// or because it sits behind a nil embedded pointer
+func shouldOmitField(fieldInfo structField, fieldValue reflect.Value) bool {
+	return !fieldValue.IsValid() ||
+		fieldInfo.omitZero && isZeroValue(fieldValue) ||
+		fieldInfo.omitEmpty && isEmptyValue(fieldValue)
 }
 
 // isEmptyValue checks if a reflect.Value represents an empty value for omitempty behavior
@@ -316,7 +379,7 @@ func evaluateObjectReflectMap(schema *Schema, mapValue reflect.Value, evaluatedP
 }
 
 // evaluatePropertiesStruct validates struct properties against schema properties
-func evaluatePropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, []*EvaluationError) {
+func evaluatePropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, []*EvaluationError) {
 	var results []*EvaluationResult
 	var errors []*EvaluationError
 	var invalidProperties []string
@@ -324,7 +387,7 @@ func evaluatePropertiesStruct(schema *Schema, structValue reflect.Value, fieldCa
 	for propName, propSchema := range *schema.Properties {
 		evaluatedProps[propName] = true
 
-		fieldInfo, exists := fieldCache.FieldsByName[propName]
+		fieldInfo, exists := fieldCache[propName]
 		if !exists {
 			// Field doesn't exist in struct, only validate as nil if required and no default
 			if slices.Contains(schema.Required, propName) && (propSchema == nil || propSchema.Default == nil) {
@@ -334,10 +397,7 @@ func evaluatePropertiesStruct(schema *Schema, structValue reflect.Value, fieldCa
 			continue
 		}
 
-		// Get field value
-		fieldValue := structValue.Field(fieldInfo.Index)
-
-		// Handle omitempty/omitzero: skip validation if field should be omitted
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 		if shouldOmitField(fieldInfo, fieldValue) {
 			continue
 		}
@@ -357,17 +417,17 @@ func evaluatePropertiesStruct(schema *Schema, structValue reflect.Value, fieldCa
 }
 
 // evaluateRequiredStruct validates required fields for structs
-func evaluateRequiredStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache) *EvaluationError {
+func evaluateRequiredStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField) *EvaluationError {
 	var missingFields []string
 
 	for _, requiredField := range schema.Required {
-		fieldInfo, exists := fieldCache.FieldsByName[requiredField]
+		fieldInfo, exists := fieldCache[requiredField]
 		if !exists {
 			missingFields = append(missingFields, requiredField)
 			continue
 		}
 
-		fieldValue := structValue.Field(fieldInfo.Index)
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 
 		// Check if field is missing or empty
 		if !fieldValue.IsValid() || isMissingValue(fieldValue) {
@@ -379,11 +439,11 @@ func evaluateRequiredStruct(schema *Schema, structValue reflect.Value, fieldCach
 }
 
 // evaluatePropertyCountStruct validates maxProperties and minProperties for structs
-func evaluatePropertyCountStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache) *EvaluationError {
+func evaluatePropertyCountStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField) *EvaluationError {
 	// Count actual non-empty properties (considering omitempty)
 	actualCount := 0
-	for _, fieldInfo := range fieldCache.FieldsByName {
-		fieldValue := structValue.Field(fieldInfo.Index)
+	for _, fieldInfo := range fieldCache {
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 		if !shouldOmitField(fieldInfo, fieldValue) {
 			actualCount++
 		}
@@ -407,16 +467,16 @@ func evaluatePropertyCountStruct(schema *Schema, structValue reflect.Value, fiel
 }
 
 // evaluatePatternPropertiesStruct validates struct properties against pattern properties
-func evaluatePatternPropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
+func evaluatePatternPropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
 	var results []*EvaluationResult
 	var invalidProperties []string
 
-	for jsonName, fieldInfo := range fieldCache.FieldsByName {
+	for jsonName, fieldInfo := range fieldCache {
 		if evaluatedProps[jsonName] {
 			continue
 		}
 
-		fieldValue := structValue.Field(fieldInfo.Index)
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 		if shouldOmitField(fieldInfo, fieldValue) {
 			continue
 		}
@@ -451,16 +511,16 @@ func evaluatePatternPropertiesStruct(schema *Schema, structValue reflect.Value, 
 }
 
 // evaluateAdditionalPropertiesStruct validates struct properties against additional properties
-func evaluateAdditionalPropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
+func evaluateAdditionalPropertiesStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField, evaluatedProps map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
 	var results []*EvaluationResult
 	var invalidProperties []string
 
-	for jsonName, fieldInfo := range fieldCache.FieldsByName {
+	for jsonName, fieldInfo := range fieldCache {
 		if evaluatedProps[jsonName] {
 			continue
 		}
 
-		fieldValue := structValue.Field(fieldInfo.Index)
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 		if shouldOmitField(fieldInfo, fieldValue) {
 			continue
 		}
@@ -493,7 +553,7 @@ func evaluateAdditionalPropertiesStruct(schema *Schema, structValue reflect.Valu
 }
 
 // evaluatePropertyNamesStruct validates struct property names
-func evaluatePropertyNamesStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache, _ map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
+func evaluatePropertyNamesStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField, _ map[string]bool, dynamicScope *DynamicScope) ([]*EvaluationResult, *EvaluationError) {
 	if schema.PropertyNames == nil {
 		return nil, nil
 	}
@@ -501,8 +561,8 @@ func evaluatePropertyNamesStruct(schema *Schema, structValue reflect.Value, fiel
 	var results []*EvaluationResult
 	var invalidProperties []string
 
-	for jsonName, fieldInfo := range fieldCache.FieldsByName {
-		fieldValue := structValue.Field(fieldInfo.Index)
+	for jsonName, fieldInfo := range fieldCache {
+		fieldValue := fieldByIndex(structValue, fieldInfo.index)
 		if shouldOmitField(fieldInfo, fieldValue) {
 			continue
 		}
@@ -533,22 +593,22 @@ func evaluatePropertyNamesStruct(schema *Schema, structValue reflect.Value, fiel
 }
 
 // evaluateDependentRequiredStruct validates dependent required properties for structs
-func evaluateDependentRequiredStruct(schema *Schema, structValue reflect.Value, fieldCache *FieldCache) *EvaluationError {
+func evaluateDependentRequiredStruct(schema *Schema, structValue reflect.Value, fieldCache map[string]structField) *EvaluationError {
 	for propName, dependentRequired := range schema.DependentRequired {
-		fieldInfo, exists := fieldCache.FieldsByName[propName]
+		fieldInfo, exists := fieldCache[propName]
 		if !exists {
 			continue
 		}
-		if isEmptyValue(structValue.Field(fieldInfo.Index)) {
+		if isEmptyValue(fieldByIndex(structValue, fieldInfo.index)) {
 			continue
 		}
 
 		for _, requiredProp := range dependentRequired {
-			depFieldInfo, depExists := fieldCache.FieldsByName[requiredProp]
+			depFieldInfo, depExists := fieldCache[requiredProp]
 			if !depExists {
 				return newDependentRequiredMissingError(requiredProp, propName)
 			}
-			if isMissingValue(structValue.Field(depFieldInfo.Index)) {
+			if isMissingValue(fieldByIndex(structValue, depFieldInfo.index)) {
 				return newDependentRequiredMissingError(requiredProp, propName)
 			}
 		}

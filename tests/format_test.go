@@ -715,6 +715,24 @@ func TestCompileBatchVsRegularCompileFormatValidation(t *testing.T) {
 	assert.Greater(t, regularFormatErrors, 0, "Should have format errors")
 }
 
+func TestEmailFormatLeadingWhitespace(t *testing.T) {
+	for _, format := range []string{"email", "idn-email"} {
+		t.Run(format, func(t *testing.T) {
+			definition := fmt.Appendf(nil, `{"type":"string","format":%q}`, format)
+			annotated, err := jsonschema.NewCompiler().Compile(definition)
+			require.NoError(t, err)
+			asserted, err := jsonschema.NewCompiler().SetAssertFormat(true).Compile(definition)
+			require.NoError(t, err)
+
+			for _, input := range []string{`" a@iana.org"`, `"\ta@iana.org"`} {
+				assert.True(t, annotated.ValidateJSON([]byte(input)).IsValid(), "%s", input)
+				assert.False(t, asserted.ValidateJSON([]byte(input)).IsValid(), "%s", input)
+			}
+			assert.True(t, asserted.ValidateJSON([]byte(`"\" a\"@iana.org"`)).IsValid())
+		})
+	}
+}
+
 // TestEmailFormatValidation_IssueCase tests the specific case from GitHub issue
 // where "test.com" (without @) should be considered invalid email format
 func TestEmailFormatValidation_IssueCase(t *testing.T) {
@@ -794,6 +812,21 @@ func TestEmailFormatValidation_IssueCase(t *testing.T) {
 			assert.False(t, result.IsValid(), "Expected '%s' to be invalid", email)
 		}
 	})
+}
+
+func TestEmailFormatIPv6TagCase(t *testing.T) {
+	for _, format := range []string{"email", "idn-email"} {
+		t.Run(format, func(t *testing.T) {
+			definition := fmt.Appendf(nil, `{"type":"string","format":%q}`, format)
+			asserted, err := jsonschema.NewCompiler().SetAssertFormat(true).Compile(definition)
+			require.NoError(t, err)
+
+			for _, input := range []string{`"a@[IPv6:::1]"`, `"a@[ipv6:::1]"`, `"a@[IPV6:::1]"`} {
+				assert.True(t, asserted.ValidateJSON([]byte(input)).IsValid(), "%s", input)
+			}
+			assert.False(t, asserted.ValidateJSON([]byte(`"a@[ipv6:1.2.3.4]"`)).IsValid())
+		})
+	}
 }
 
 // TestEmailFormatValidation_CompilerMethods tests different ways to enable format validation

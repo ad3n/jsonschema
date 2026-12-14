@@ -4,9 +4,9 @@ import (
 	"errors"
 	"net"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"regexp/syntax"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -103,24 +103,21 @@ func IsTime(v any) bool {
 	if len(str) < 9 || str[2] != ':' || str[5] != ':' {
 		return false
 	}
-	isInRange := func(str string, minVal, maxVal int) (int, bool) {
-		n, err := strconv.Atoi(str)
-		if err != nil {
+	parseTimePart := func(part string, maxValue int) (int, bool) {
+		if !isASCIIDigit(rune(part[0])) || !isASCIIDigit(rune(part[1])) {
 			return 0, false
 		}
-		if n < minVal || n > maxVal {
-			return 0, false
-		}
-		return n, true
+		value := int(part[0]-'0')*10 + int(part[1]-'0')
+		return value, value <= maxValue
 	}
 	var h, m, s int
-	if h, ok = isInRange(str[0:2], 0, 23); !ok {
+	if h, ok = parseTimePart(str[0:2], 23); !ok {
 		return false
 	}
-	if m, ok = isInRange(str[3:5], 0, 59); !ok {
+	if m, ok = parseTimePart(str[3:5], 59); !ok {
 		return false
 	}
-	if s, ok = isInRange(str[6:8], 0, 60); !ok {
+	if s, ok = parseTimePart(str[6:8], 60); !ok {
 		return false
 	}
 	str = str[8:]
@@ -170,10 +167,10 @@ func IsTime(v any) bool {
 
 		var zh, zm int
 		ok := false
-		if zh, ok = isInRange(str[1:3], 0, 23); !ok {
+		if zh, ok = parseTimePart(str[1:3], 23); !ok {
 			return false
 		}
-		if zm, ok = isInRange(str[4:6], 0, 59); !ok {
+		if zm, ok = parseTimePart(str[4:6], 59); !ok {
 			return false
 		}
 
@@ -367,6 +364,11 @@ func isEmail(s string, international bool) bool {
 		return false
 	}
 
+	// net/mail skips leading spaces and tabs, which are not part of an addr-spec.
+	if s != "" && (s[0] == ' ' || s[0] == '\t') {
+		return false
+	}
+
 	at := strings.LastIndexByte(s, '@')
 	if at <= 0 || at == len(s)-1 || at > 64 {
 		return false
@@ -375,9 +377,13 @@ func isEmail(s string, international bool) bool {
 	switch {
 	case len(domain) >= 2 && domain[0] == '[' && domain[len(domain)-1] == ']':
 		ip := domain[1 : len(domain)-1]
-		if ipv6, ok := strings.CutPrefix(ip, "IPv6:"); ok {
-			if !IsIPV6(ipv6) {
+		// The "IPv6:" tag is case-insensitive (RFC 5321, section 4.1.3; RFC 5234, section 2.3).
+		if len(ip) >= 5 && strings.EqualFold(ip[:5], "IPv6:") {
+			if !IsIPV6(ip[5:]) {
 				return false
+			}
+			if ip[:5] != "IPv6:" {
+				s = s[:at+1] + "[IPv6:" + ip[5:] + "]"
 			}
 		} else if !IsIPV4(ip) {
 			return false
@@ -412,23 +418,8 @@ func IsIPV4(v any) bool {
 	if !ok {
 		return true
 	}
-	groups := strings.Split(s, ".")
-	if len(groups) != 4 {
-		return false
-	}
-	for _, group := range groups {
-		n, err := strconv.Atoi(group)
-		if err != nil {
-			return false
-		}
-		if n < 0 || n > 255 {
-			return false
-		}
-		if len(group) > 1 && group[0] == '0' {
-			return false // leading zeroes should be rejected, as they are treated as octals
-		}
-	}
-	return true
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Is4()
 }
 
 // IsIPV6 tells whether given string is a valid representation of an IPv6 address
@@ -533,6 +524,10 @@ func validIdentifierCharacters(s string, allowIRI bool) bool {
 	if strings.HasPrefix(location, "//") {
 		authority, path, hasPath := strings.Cut(strings.TrimPrefix(location, "//"), "/")
 		if !validIdentifierComponent(authority, ":@[]", allowIRI, false) {
+			return false
+		}
+		// RFC 3986 authority = [ userinfo "@" ] host [ ":" port ]; "@" is not allowed in userinfo.
+		if strings.Count(authority, "@") > 1 {
 			return false
 		}
 		if hasPath {
