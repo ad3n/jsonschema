@@ -4,6 +4,7 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"hash/maphash"
+	"math"
 	"math/big"
 	"os"
 	"os/exec"
@@ -26,6 +27,8 @@ func TestJSONEqualityImpliesEqualHash(t *testing.T) {
 	}{
 		{name: "null and nil pointer", a: nil, b: nilInt},
 		{name: "heterogeneous number", a: NamedInt(1), b: stdjson.Number("1.0")},
+		{name: "minimum int64", a: int64(math.MinInt64), b: stdjson.Number("-9223372036854775808")},
+		{name: "maximum uint64", a: uint64(math.MaxUint64), b: stdjson.Number("18446744073709551615")},
 		{name: "named string", a: NamedString("value"), b: "value"},
 		{name: "array and slice", a: [2]int{1, 2}, b: []any{stdjson.Number("1"), float64(2)}},
 		{name: "named map key", a: map[Key]NamedInt{"answer": 42}, b: map[string]any{"answer": stdjson.Number("42.0")}},
@@ -47,7 +50,7 @@ func TestJSONEqualityImpliesEqualHash(t *testing.T) {
 func TestJSONEqualityRejectsUnsupportedValues(t *testing.T) {
 	type unsupported struct{ Value int }
 
-	values := []any{
+	values := [...]any{
 		unsupported{Value: 1},
 		map[int]string{1: "one"},
 		complex(1, 2),
@@ -63,6 +66,16 @@ func TestJSONEqualityRejectsUnsupportedValues(t *testing.T) {
 		if !uniqueSchema.Validate([]any{value, value}).IsValid() {
 			t.Fatalf("unsupported %T value was treated as a JSON duplicate", value)
 		}
+	}
+
+	if !uniqueSchema.Validate(values[:]).IsValid() {
+		t.Fatal("unsupported values sharing a hash were treated as duplicates")
+	}
+
+	duplicate := uniqueSchema.Validate(append(values[:], 7, stdjson.Number("7.0")))
+	err := duplicate.Errors["uniqueItems"]
+	if err == nil || err.Params["index1"] != len(values) || err.Params["index2"] != len(values)+1 {
+		t.Fatalf("wrong duplicate reported after a collision: %v", err)
 	}
 }
 
@@ -111,6 +124,8 @@ func TestJSONEqualityRejectsCycles(t *testing.T) {
 
 func FuzzJSONEqualityHashInvariant(f *testing.F) {
 	f.Add(`1`, `1.0`)
+	f.Add(`-9223372036854775808`, `-9223372036854775808.0`)
+	f.Add(`18446744073709551615`, `18446744073709551615.0`)
 	f.Add(`{"answer":42,"items":[true,null]}`, `{"items":[true,null],"answer":42.0}`)
 	f.Add(`[1,2,3]`, `[1,2,4]`)
 	f.Add(`"value"`, `null`)

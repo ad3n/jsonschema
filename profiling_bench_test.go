@@ -96,3 +96,40 @@ func BenchmarkProfileUniqueRepresentations(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSchemaValidity(b *testing.B) {
+	object := func(id string) map[string]any {
+		return map[string]any{"id": id, "active": true, "metadata": map[string]any{"region": "id"}}
+	}
+
+	benchmarks := []struct {
+		name     string
+		document string
+		instance any
+	}{
+		{"scalar", `{"type":"string","minLength":2}`, "value"},
+		{"uniqueObjects", `{"type":"array","uniqueItems":true}`, []any{object("a"), object("b"), object("c")}},
+	}
+
+	for _, benchmark := range benchmarks {
+		schema, err := NewCompiler().Compile([]byte(benchmark.document))
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run(benchmark.name+"/Validate", func(b *testing.B) {
+			for b.Loop() {
+				if !schema.Validate(benchmark.instance).IsValid() {
+					b.Fatal("valid instance rejected")
+				}
+			}
+		})
+		b.Run(benchmark.name+"/IsValid", func(b *testing.B) {
+			for b.Loop() {
+				if !schema.IsValid(benchmark.instance) {
+					b.Fatal("valid instance rejected")
+				}
+			}
+		})
+	}
+}

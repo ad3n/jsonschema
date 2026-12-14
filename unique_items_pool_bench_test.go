@@ -11,7 +11,7 @@ func BenchmarkValidateUniqueObjects(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	for _, size := range []int{10, 1000} {
+	for _, size := range []int{10, 1000, 4096} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			items := make([]any, size)
 			for i := range items {

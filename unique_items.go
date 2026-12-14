@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strconv"
 )
 
 const (
@@ -46,20 +47,21 @@ func evaluateUniqueItems(schema *Schema, data []any) *EvaluationError {
 		return nil
 	}
 
-	var hashes map[uint64][]int
+	var hashes map[uint64]int
 	if maxLength <= maxPooledUniqueItems {
-		pooled := uniqueItemsPool.Get().(*map[uint64][]int)
+		pooled := uniqueItemsPool.Get().(*map[uint64]int)
 		defer releaseUniqueItems(pooled)
 
 		hashes = *pooled
 	}
 
 	if hashes == nil {
-		hashes = make(map[uint64][]int, maxLength)
+		hashes = make(map[uint64]int, maxLength)
 	}
 
 	seed := maphash.MakeSeed()
 	number := Rat{new(big.Rat)}
+	var collisions map[uint64][]int
 
 	for i := range maxLength {
 		item := data[i]
@@ -68,22 +70,38 @@ func evaluateUniqueItems(schema *Schema, data []any) *EvaluationError {
 		hashJSONValue(&h, item, &number)
 		hashValue := h.Sum64()
 
-		if indices := hashes[hashValue]; len(indices) > 0 {
-			for _, j := range indices {
-				if deepEqualJSON(item, data[j]) {
-					return NewEvaluationError("uniqueItems", "unique_items_mismatch",
-						"Array items at indices {index1} and {index2} are not unique", map[string]any{
-							"index1": j,
-							"index2": i,
-						})
-				}
+		first, exists := hashes[hashValue]
+		if !exists {
+			hashes[hashValue] = i
+			continue
+		}
+
+		if deepEqualJSON(item, data[first]) {
+			return uniqueItemsMismatch(first, i)
+		}
+
+		for _, previous := range collisions[hashValue] {
+			if deepEqualJSON(item, data[previous]) {
+				return uniqueItemsMismatch(previous, i)
 			}
 		}
 
-		hashes[hashValue] = append(hashes[hashValue], i)
+		if collisions == nil {
+			collisions = make(map[uint64][]int)
+		}
+
+		collisions[hashValue] = append(collisions[hashValue], i)
 	}
 
 	return nil
+}
+
+func uniqueItemsMismatch(first, second int) *EvaluationError {
+	return NewEvaluationError("uniqueItems", "unique_items_mismatch",
+		"Array items at indices {index1} and {index2} are not unique", map[string]any{
+			"index1": first,
+			"index2": second,
+		})
 }
 
 func hashJSONValue(h *maphash.Hash, v any, number *Rat) {
@@ -161,10 +179,20 @@ func hashJSONValueState(h *maphash.Hash, v any, active []jsonVisit, scratch *Rat
 
 func writeHashNumber(h *maphash.Hash, number *Rat) {
 	var inline [64]byte
-	value := number.Num().Append(inline[:0], 10)
-	if !number.IsInt() {
-		value = append(value, '/')
-		value = number.Denom().Append(value, 10)
+	numerator := number.Num()
+	integral := number.IsInt()
+	var value []byte
+	switch {
+	case integral && numerator.IsInt64():
+		value = strconv.AppendInt(inline[:0], numerator.Int64(), 10)
+	case integral && numerator.IsUint64():
+		value = strconv.AppendUint(inline[:0], numerator.Uint64(), 10)
+	default:
+		value = numerator.Append(inline[:0], 10)
+		if !integral {
+			value = append(value, '/')
+			value = number.Denom().Append(value, 10)
+		}
 	}
 
 	writeHashLength(h, hashNumber, len(value))

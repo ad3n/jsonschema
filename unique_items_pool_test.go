@@ -8,7 +8,7 @@ import (
 )
 
 func TestReleaseUniqueItems(t *testing.T) {
-	hashes := map[uint64][]int{1: {0, 2}, 2: {1}}
+	hashes := map[uint64]int{1: 0, 2: 1}
 	releaseUniqueItems(&hashes)
 	require.Empty(t, hashes)
 }

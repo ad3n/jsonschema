@@ -10,71 +10,98 @@ import (
 // Validate checks if the given instance conforms to the schema.
 // This method automatically detects the input type and delegates to the appropriate validation method.
 func (s *Schema) Validate(instance any) *EvaluationResult {
-	if s == nil {
-		return nilSchemaResult()
-	}
+	return s.validateInput(instance, nil)
+}
+
+// IsValid reports the validity of instance using the same rules as Validate.
+func (s *Schema) IsValid(instance any) bool {
+	scope := acquireDynamicScope()
+	defer func() {
+		scope.validityResult = EvaluationResult{}
+		releaseDynamicScope(scope)
+	}()
+
+	scope.validityResult.Valid = true
+	return s.validateInput(instance, scope).Valid
+}
+
+func (s *Schema) validateInput(instance any, scope *DynamicScope) *EvaluationResult {
 	switch data := instance.(type) {
 	case []byte:
-		return s.ValidateJSON(data)
+		return s.validateJSON(data, scope)
 	case map[string]any:
-		return s.ValidateMap(data)
+		return s.validate(data, scope)
 	default:
 		if bytes, ok := convertToByteSlice(instance); ok {
-			return s.ValidateJSON(bytes)
+			return s.validateJSON(bytes, scope)
 		}
-		return s.ValidateStruct(instance)
+
+		return s.validate(instance, scope)
 	}
 }
 
 // ValidateJSON validates JSON data provided as []byte.
 // The input is guaranteed to be treated as JSON data and parsed accordingly.
 func (s *Schema) ValidateJSON(data []byte) *EvaluationResult {
+	return s.validateJSON(data, nil)
+}
+
+func (s *Schema) validateJSON(data []byte, scope *DynamicScope) *EvaluationResult {
 	if s == nil {
-		return nilSchemaResult()
+		return s.validationFailure(scope, NewEvaluationError("schema", "nil_schema", "Schema must not be nil"))
 	}
+
 	var parsed any
 	err := s.Compiler().jsonDecoder(data, &parsed)
 	if err != nil {
-		result := NewEvaluationResult(s)
-		result.AddError(NewEvaluationError("format", "invalid_json", "Invalid JSON format"))
-		return result
+		return s.validationFailure(scope, NewEvaluationError("format", "invalid_json", "Invalid JSON format"))
 	}
 
-	return s.validate(parsed)
+	return s.validate(parsed, scope)
 }
 
 // ValidateStruct validates Go struct data directly using reflection.
 // This method uses cached reflection data for optimal performance.
 func (s *Schema) ValidateStruct(instance any) *EvaluationResult {
-	return s.validate(instance)
+	return s.validate(instance, nil)
 }
 
 // ValidateMap validates map[string]any data directly.
 // This method provides optimal performance for pre-parsed JSON data.
 func (s *Schema) ValidateMap(data map[string]any) *EvaluationResult {
-	return s.validate(data)
+	return s.validate(data, nil)
 }
 
-func (s *Schema) validate(instance any) *EvaluationResult {
+func (s *Schema) validate(instance any, scope *DynamicScope) *EvaluationResult {
 	if s == nil {
-		return nilSchemaResult()
+		return s.validationFailure(scope, NewEvaluationError("schema", "nil_schema", "Schema must not be nil"))
 	}
 
 	if !s.compiled {
 		if err := s.checkReferenceReadiness(make(map[*Schema]bool)); err != nil {
-			return NewEvaluationResult(s).AddError(err)
+			return s.validationFailure(scope, err)
 		}
 	}
-	dynamicScope := acquireDynamicScope()
-	defer releaseDynamicScope(dynamicScope)
 
-	result, _, _ := s.evaluate(instance, dynamicScope)
+	if scope != nil {
+		result, _, _ := s.evaluateInto(instance, scope, &scope.validityResult)
+		return result
+	}
+
+	scope = acquireDynamicScope()
+	defer releaseDynamicScope(scope)
+
+	result, _, _ := s.evaluate(instance, scope)
 	return result
 }
 
-func nilSchemaResult() *EvaluationResult {
-	result := NewEvaluationResult(nil)
-	return result.AddError(NewEvaluationError("schema", "nil_schema", "Schema must not be nil"))
+func (s *Schema) validationFailure(scope *DynamicScope, err *EvaluationError) *EvaluationResult {
+	if scope == nil {
+		return NewEvaluationResult(s).AddError(err)
+	}
+
+	scope.validityResult.Valid = false
+	return &scope.validityResult
 }
 
 func (s *Schema) checkReferenceReadiness(visited map[*Schema]bool) *EvaluationError {
@@ -124,11 +151,18 @@ func (s *Schema) processJSONBytes(jsonBytes []byte) (any, error) {
 }
 
 func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*EvaluationResult, map[string]bool, map[int]bool) {
+	return s.evaluateInto(instance, dynamicScope, nil)
+}
+
+func (s *Schema) evaluateInto(instance any, dynamicScope *DynamicScope, result *EvaluationResult) (*EvaluationResult, map[string]bool, map[int]bool) {
 	instance = s.preprocessByteInput(instance)
+	if result == nil {
+		result = NewEvaluationResult(s)
+	}
+
+	evaluatedProps, evaluatedItems := dynamicScope.newEvaluationAnnotations(instance)
 
 	if dynamicScope.ContainsEvaluation(s, instance) {
-		result := NewEvaluationResult(s)
-		evaluatedProps, evaluatedItems := newEvaluationAnnotations(instance)
 		s.processBasicValidationWithoutRefs(instance, result, evaluatedProps, evaluatedItems)
 		return result, evaluatedProps, evaluatedItems
 	}
@@ -136,13 +170,11 @@ func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*Evaluation
 	dynamicScope.Push(s, instance)
 	defer dynamicScope.Pop()
 
-	result := NewEvaluationResult(s)
-	evaluatedProps, evaluatedItems := newEvaluationAnnotations(instance)
-
 	if s.Boolean != nil {
 		if err := s.evaluateBoolean(instance, evaluatedProps, evaluatedItems); err != nil {
 			result.AddError(err)
 		}
+
 		return result, evaluatedProps, evaluatedItems
 	}
 
@@ -156,14 +188,17 @@ func (s *Schema) evaluate(instance any, dynamicScope *DynamicScope) (*Evaluation
 	return result, evaluatedProps, evaluatedItems
 }
 
-// newEvaluationAnnotations allocates only the annotation map that can be
-// populated for the current instance. JSON Schema applicators evaluate child
-// schemas against the same instance, so scalar evaluations cannot produce
-// property or item annotations, objects cannot produce item annotations, and
-// arrays cannot produce property annotations.
-func newEvaluationAnnotations(instance any) (map[string]bool, map[int]bool) {
+func (ds *DynamicScope) newEvaluationAnnotations(instance any) (map[string]bool, map[int]bool) {
 	if _, ok := instance.([]any); ok {
-		return nil, make(map[int]bool)
+		if !ds.IsEmpty() {
+			return nil, make(map[int]bool)
+		}
+
+		if ds.rootItems == nil {
+			ds.rootItems = make(map[int]bool)
+		}
+
+		return nil, ds.rootItems
 	}
 
 	rv := reflect.ValueOf(instance)
@@ -171,15 +206,26 @@ func newEvaluationAnnotations(instance any) (map[string]bool, map[int]bool) {
 		if rv.IsNil() {
 			return nil, nil
 		}
+
 		rv = rv.Elem()
 	}
+
 	if !rv.IsValid() {
 		return nil, nil
 	}
 
 	if rv.Kind() == reflect.Struct || (rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String) {
-		return make(map[string]bool), nil
+		if !ds.IsEmpty() {
+			return make(map[string]bool), nil
+		}
+
+		if ds.rootProperties == nil {
+			ds.rootProperties = make(map[string]bool)
+		}
+
+		return ds.rootProperties, nil
 	}
+
 	return nil, nil
 }
 
@@ -754,11 +800,17 @@ func validateArrayConstraints(schema *Schema, items []any) []*EvaluationError {
 
 // DynamicScope struct defines a stack specifically for handling Schema types.
 type DynamicScope struct {
-	schemas      []*Schema // Slice storing pointers to Schema
-	instanceKeys []evaluationInstanceKey
+	schemas        []*Schema
+	instanceKeys   []evaluationInstanceKey
+	rootProperties map[string]bool
+	rootItems      map[int]bool
+	validityResult EvaluationResult
 }
 
-const maxPooledDynamicScopeCapacity = 64
+const (
+	maxPooledDynamicScopeCapacity = 64
+	maxPooledRootAnnotations      = 128
+)
 
 var dynamicScopePool = sync.Pool{
 	New: func() any {
@@ -778,16 +830,32 @@ func releaseDynamicScope(ds *DynamicScope) {
 		return
 	}
 
-	// Clear every live slot before pooling so schemas, input strings, and other
-	// caller-owned values cannot be retained beyond validation.
 	clear(ds.schemas)
 	clear(ds.instanceKeys)
 	if cap(ds.schemas) > maxPooledDynamicScopeCapacity || cap(ds.instanceKeys) > maxPooledDynamicScopeCapacity {
 		return
 	}
+
+	if len(ds.rootProperties) != 0 {
+		ds.rootProperties = resetRootAnnotations(ds.rootProperties)
+	}
+
+	if len(ds.rootItems) != 0 {
+		ds.rootItems = resetRootAnnotations(ds.rootItems)
+	}
+
 	ds.schemas = ds.schemas[:0]
 	ds.instanceKeys = ds.instanceKeys[:0]
 	dynamicScopePool.Put(ds)
+}
+
+func resetRootAnnotations[K comparable](annotations map[K]bool) map[K]bool {
+	if len(annotations) > maxPooledRootAnnotations {
+		return nil
+	}
+
+	clear(annotations)
+	return annotations
 }
 
 // NewDynamicScope creates and returns a new empty DynamicScope.

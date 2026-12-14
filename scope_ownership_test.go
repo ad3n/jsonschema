@@ -26,10 +26,10 @@ func poppedInput(scope *jsonschema.DynamicScope, schema *jsonschema.Schema) weak
 	return pointer
 }
 
-func validatedInput(schema *jsonschema.Schema) weak.Pointer[scopePayload] {
+func validatedInput(validate func(any)) weak.Pointer[scopePayload] {
 	payload := new(scopePayload)
 	pointer := weak.Make(payload)
-	schema.ValidateStruct(struct{ Payload *scopePayload }{payload})
+	validate(struct{ Payload *scopePayload }{payload})
 	runtime.KeepAlive(payload)
 	return pointer
 }
@@ -44,10 +44,16 @@ func TestScopeReleasesCallerInput(t *testing.T) {
 		require.True(t, pointer.Value() == nil, "Pop must release the removed input while the scope remains live")
 		runtime.KeepAlive(scope)
 		scope.Pop()
-		for range 16 {
-			pointer = validatedInput(schema)
-			runtime.GC()
-			require.True(t, pointer.Value() == nil, "pooled validation scope must not retain caller input")
+		validators := []func(any){
+			func(input any) { schema.ValidateStruct(input) },
+			func(input any) { schema.IsValid(input) },
+		}
+		for _, validate := range validators {
+			for range 16 {
+				pointer = validatedInput(validate)
+				runtime.GC()
+				require.True(t, pointer.Value() == nil, "pooled validation scope must not retain caller input")
+			}
 		}
 
 		return

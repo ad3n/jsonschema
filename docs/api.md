@@ -187,6 +187,18 @@ if result.IsValid() {
 }
 ```
 
+#### `(*Schema) IsValid(data any) bool`
+
+Reports whether the instance is valid. It uses the same input handling and
+validation rules as `Validate`, including custom codecs and format settings.
+Use it when you only need the boolean. With a warm pool, simple compiled
+schemas can validate pre-parsed input without allocating. JSON decoding and
+schemas that build child results can still allocate.
+
+```go
+valid := schema.IsValid(data)
+```
+
 #### `(*Schema) ValidateJSON(data []byte) *EvaluationResult`
 
 Optimized validation for JSON bytes.

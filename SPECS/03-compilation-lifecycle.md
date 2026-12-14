@@ -92,3 +92,12 @@ invalidation. For repeated validation of large constructor documents, serialize
 and compile once, then reuse the returned graph. The constructor lifecycle
 benchmark compares construction, compilation, and both validation paths using
 the same constraints with increasing numbers of unused definitions.
+
+## Validation result ownership
+
+`Validate` and its type-specific entry points return caller-owned results. A
+later validation must not change those results. `Schema.IsValid` uses the same
+input handling and validation semantics as `Validate` and returns only the
+validity flag. Scratch storage, including internal tracking for evaluated
+properties and items, can be reused after the call. It must not retain caller
+data between calls or back any returned evaluation result.
